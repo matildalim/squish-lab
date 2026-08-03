@@ -1,8 +1,19 @@
 import "./style.css";
 import * as THREE from "three";
 
+import {
+  RoundedBoxGeometry,
+} from "three/addons/geometries/RoundedBoxGeometry.js";
+
+import {
+  crunchyMaterial,
+  mochiMaterial,
+  type SquishyMaterial,
+  type SquishyShape,
+} from "./squishy/materials";
+
 /*
- * 1. Find the HTML element that will contain the canvas.
+ * HTML container
  */
 
 const appElement =
@@ -13,7 +24,7 @@ if (!appElement) {
 }
 
 /*
- * 2. Create the Three.js scene.
+ * Scene
  */
 
 const scene = new THREE.Scene();
@@ -21,7 +32,7 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color("#fff7fb");
 
 /*
- * 3. Create the camera.
+ * Camera
  */
 
 const camera = new THREE.PerspectiveCamera(
@@ -34,7 +45,7 @@ const camera = new THREE.PerspectiveCamera(
 camera.position.set(0, 0, 5);
 
 /*
- * 4. Create the renderer.
+ * Renderer
  */
 
 const renderer = new THREE.WebGLRenderer({
@@ -51,64 +62,166 @@ renderer.setSize(
 );
 
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type =
+  THREE.PCFSoftShadowMap;
 
 appElement.appendChild(renderer.domElement);
 
 /*
- * 5. Create the squishy geometry.
+ * Active preset
  */
 
-const geometry = new THREE.SphereGeometry(
-  1.25,
-  64,
-  64,
+let activeMaterial = mochiMaterial;
+
+/*
+ * Scene measurements
+ */
+
+const floorY = -1.25;
+
+/*
+ * Create geometry for each shape.
+ */
+
+function createSquishyGeometry(
+  shape: SquishyShape,
+): THREE.BufferGeometry {
+  if (shape === "sphere") {
+    return new THREE.SphereGeometry(
+      1.25,
+      64,
+      64,
+    );
+  }
+
+  return new RoundedBoxGeometry(
+    2.7,  // width
+    1.05, // height
+    1.15, // depth
+    16,   // corner subdivisions
+    0.2,  // corner radius
+  );
+}
+
+/*
+ * Initial geometry
+ */
+
+let geometry = createSquishyGeometry(
+  activeMaterial.shape,
 );
 
 /*
- * Three.js stores all vertex positions inside
- * the geometry's position buffer.
+ * Deformation data belonging to one geometry.
  */
-const positionAttribute = geometry.getAttribute(
-  "position",
-) as THREE.BufferAttribute;
+
+type SquishyGeometryData = {
+  positionAttribute: THREE.BufferAttribute;
+  originalPositions: Float32Array;
+  originalNormals: Float32Array;
+  vertexVelocities: Float32Array;
+};
 
 /*
- * Save a permanent copy of the original sphere.
- * These positions are the targets that vertices
- * return to after the squishy is released.
+ * Preserve a geometry's original positions and
+ * surface normals.
  */
-const originalPositions = new Float32Array(
-  positionAttribute.array,
-);
+
+function captureGeometryData(
+  targetGeometry: THREE.BufferGeometry,
+): SquishyGeometryData {
+  targetGeometry.computeVertexNormals();
+
+  const positionAttribute =
+    targetGeometry.getAttribute(
+      "position",
+    ) as THREE.BufferAttribute;
+
+  const normalAttribute =
+    targetGeometry.getAttribute(
+      "normal",
+    ) as THREE.BufferAttribute;
+
+  /*
+   * The position data will be changed repeatedly.
+   */
+
+  positionAttribute.setUsage(
+    THREE.DynamicDrawUsage,
+  );
+
+  const originalPositions =
+    new Float32Array(
+      positionAttribute.array,
+    );
+
+  const originalNormals =
+    new Float32Array(
+      normalAttribute.array,
+    );
+
+  /*
+   * Each vertex stores x, y and z velocity.
+   */
+
+  const vertexVelocities =
+    new Float32Array(
+      originalPositions.length,
+    );
+
+  return {
+    positionAttribute,
+    originalPositions,
+    originalNormals,
+    vertexVelocities,
+  };
+}
+
+let {
+  positionAttribute,
+  originalPositions,
+  originalNormals,
+  vertexVelocities,
+} = captureGeometryData(geometry);
 
 /*
- * Each vertex has an x, y and z velocity.
+ * Physical surface material
  *
- * The velocity array therefore has the same
- * length as the position array.
+ * This supports the glossy clearcoat and subtle
+ * transmission used by the crunchy butter.
  */
-const vertexVelocities = new Float32Array(
-  originalPositions.length,
-);
+
+const material =
+  new THREE.MeshPhysicalMaterial({
+    color: activeMaterial.color,
+    roughness: activeMaterial.roughness,
+    metalness: 0,
+
+    clearcoat:
+      activeMaterial.clearcoat,
+
+    clearcoatRoughness:
+      activeMaterial.clearcoatRoughness,
+
+    transmission:
+      activeMaterial.transmission,
+
+    thickness:
+      activeMaterial.thickness,
+
+    ior:
+      activeMaterial.ior,
+
+    /*
+     * Transmission is used instead of ordinary
+     * alpha transparency.
+     */
+    opacity: 1,
+  });
 
 /*
- * Tell Three.js that the position data will
- * change frequently.
+ * Main squishy mesh
  */
-positionAttribute.setUsage(
-  THREE.DynamicDrawUsage,
-);
-
-/*
- * 6. Create the squishy material and mesh.
- */
-
-const material = new THREE.MeshStandardMaterial({
-  color: "#f3a7c3",
-  roughness: 0.55,
-  metalness: 0,
-});
 
 const squishy = new THREE.Mesh(
   geometry,
@@ -120,7 +233,90 @@ squishy.castShadow = true;
 scene.add(squishy);
 
 /*
- * 7. Create the raycaster and pointer.
+ * Store the original lowest point of the current
+ * geometry so it can remain on the floor while
+ * being scaled.
+ */
+
+let baseGeometryMinY = 0;
+
+function placeSquishyOnFloor(): void {
+  geometry.computeBoundingBox();
+
+  const bounds = geometry.boundingBox;
+
+  if (!bounds) {
+    return;
+  }
+
+  baseGeometryMinY = bounds.min.y;
+
+  squishy.position.y =
+    floorY -
+    baseGeometryMinY * squishy.scale.y;
+}
+
+placeSquishyOnFloor();
+
+/*
+ * Lighting
+ */
+
+const ambientLight = new THREE.AmbientLight(
+  0xffffff,
+  1.5,
+);
+
+scene.add(ambientLight);
+
+const directionalLight =
+  new THREE.DirectionalLight(
+    0xffffff,
+    2.5,
+  );
+
+directionalLight.position.set(3, 4, 5);
+
+directionalLight.castShadow = true;
+
+directionalLight.shadow.mapSize.width =
+  1024;
+
+directionalLight.shadow.mapSize.height =
+  1024;
+
+scene.add(directionalLight);
+
+/*
+ * Floor
+ */
+
+const floorGeometry =
+  new THREE.PlaneGeometry(
+    10,
+    10,
+  );
+
+const floorMaterial =
+  new THREE.MeshStandardMaterial({
+    color: "#f8dfe9",
+    roughness: 0.9,
+    metalness: 0,
+  });
+
+const floor = new THREE.Mesh(
+  floorGeometry,
+  floorMaterial,
+);
+
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = floorY;
+floor.receiveShadow = true;
+
+scene.add(floor);
+
+/*
+ * Raycasting
  */
 
 const raycaster = new THREE.Raycaster();
@@ -128,14 +324,15 @@ const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
 
 /*
- * 8. Create the visible contact marker.
+ * Visible contact marker
  */
 
-const markerGeometry = new THREE.SphereGeometry(
-  0.06,
-  16,
-  16,
-);
+const markerGeometry =
+  new THREE.SphereGeometry(
+    0.06,
+    16,
+    16,
+  );
 
 const markerMaterial =
   new THREE.MeshBasicMaterial({
@@ -152,39 +349,229 @@ contactMarker.visible = false;
 scene.add(contactMarker);
 
 /*
- * 9. Configure deformation and spring behaviour.
+ * Interaction state
  */
-
-const dentRadius = 0.48;
-const dentDepth = 0.28;
-const buldgeRadius = 0.82;
-const buldgeDepth = 0.08;
-
-const springStrength = 0.1;
-const damping = 0.82;
-const settleThreshold = 0.0001;
 
 let isPressed = false;
 let isRecovering = false;
-let activePointerId:number | null = null;
+
+let activePointerId: number | null = null;
+
 let pressStrength = 0;
-const minimumPressStrength = 0.12;
-const pressBuildSpeed = 1.8;
-const activeHitPoint = new THREE.Vector3();
+
+const settleThreshold = 0.0001;
 
 /*
- * Reusable vectors.
- *
- * Reusing them avoids creating thousands of
- * temporary Vector3 objects during vertex loops.
+ * Whole-object compression
  */
-const localHitPoint = new THREE.Vector3();
-const vertex = new THREE.Vector3();
-const surfaceDirection = new THREE.Vector3();
+
+const wholeScaleTarget =
+  new THREE.Vector3(1, 1, 1);
 
 /*
- * 10. Convert the browser pointer position into
- * Three.js normalised device coordinates.
+ * Crunch thresholds that have fired during the
+ * current press.
+ */
+
+const triggeredCrunchThresholds =
+  new Set<number>();
+
+/*
+ * Current geometry shape
+ */
+
+let activeShape = activeMaterial.shape;
+
+/*
+ * Reusable vectors
+ */
+
+const activeWorldHitPoint =
+  new THREE.Vector3();
+
+const activeLocalHitPoint =
+  new THREE.Vector3();
+
+const vertex =
+  new THREE.Vector3();
+
+const surfaceDirection =
+  new THREE.Vector3();
+
+/*
+ * Store a new hit point in both world and local
+ * coordinates.
+ */
+
+function setActiveHitPoint(
+  worldHitPoint: THREE.Vector3,
+): void {
+  activeWorldHitPoint.copy(
+    worldHitPoint,
+  );
+
+  activeLocalHitPoint.copy(
+    worldHitPoint,
+  );
+
+  squishy.worldToLocal(
+    activeLocalHitPoint,
+  );
+
+  contactMarker.position.copy(
+    activeWorldHitPoint,
+  );
+}
+
+/*
+ * Replace the current geometry.
+ */
+
+function replaceSquishyGeometry(
+  nextShape: SquishyShape,
+): void {
+  if (nextShape === activeShape) {
+    return;
+  }
+
+  const previousGeometry = geometry;
+
+  geometry = createSquishyGeometry(
+    nextShape,
+  );
+
+  squishy.geometry = geometry;
+
+  const geometryData =
+    captureGeometryData(geometry);
+
+  positionAttribute =
+    geometryData.positionAttribute;
+
+  originalPositions =
+    geometryData.originalPositions;
+
+  originalNormals =
+    geometryData.originalNormals;
+
+  vertexVelocities =
+    geometryData.vertexVelocities;
+
+  activeShape = nextShape;
+
+  /*
+   * Remove interaction state belonging to the
+   * previous shape.
+   */
+
+  isRecovering = false;
+  pressStrength = 0;
+
+  squishy.scale.set(1, 1, 1);
+  wholeScaleTarget.set(1, 1, 1);
+
+  triggeredCrunchThresholds.clear();
+
+  contactMarker.visible = false;
+
+  placeSquishyOnFloor();
+
+  /*
+   * Release GPU resources belonging to the old
+   * geometry.
+   */
+
+  previousGeometry.dispose();
+}
+
+/*
+ * Change the active material preset.
+ */
+
+function selectMaterial(
+  nextMaterial: SquishyMaterial,
+): void {
+  /*
+   * Avoid changing geometry during an active
+   * interaction.
+   */
+
+  if (isPressed) {
+    return;
+  }
+
+  activeMaterial = nextMaterial;
+
+  replaceSquishyGeometry(
+    activeMaterial.shape,
+  );
+
+  material.color.set(
+    activeMaterial.color,
+  );
+
+  material.roughness =
+    activeMaterial.roughness;
+
+  material.clearcoat =
+    activeMaterial.clearcoat;
+
+  material.clearcoatRoughness =
+    activeMaterial.clearcoatRoughness;
+
+  material.transmission =
+    activeMaterial.transmission;
+
+  material.thickness =
+    activeMaterial.thickness;
+
+  material.ior =
+    activeMaterial.ior;
+
+  /*
+   * Some physical-material changes may require
+   * Three.js to rebuild its shader.
+   */
+
+  material.needsUpdate = true;
+
+  triggeredCrunchThresholds.clear();
+
+  console.log(
+    `Active material: ${activeMaterial.name}`,
+  );
+}
+
+/*
+ * Temporary keyboard controls
+ *
+ * M = Mochi
+ * C = Crunchy Butter
+ */
+
+window.addEventListener(
+  "keydown",
+  (event: KeyboardEvent): void => {
+    if (event.repeat) {
+      return;
+    }
+
+    const selectedKey =
+      event.key.toLowerCase();
+
+    if (selectedKey === "m") {
+      selectMaterial(mochiMaterial);
+    }
+
+    if (selectedKey === "c") {
+      selectMaterial(crunchyMaterial);
+    }
+  },
+);
+
+/*
+ * Convert browser pixels into Three.js normalised
+ * device coordinates.
  */
 
 function updatePointerPosition(
@@ -209,25 +596,44 @@ function updatePointerPosition(
 }
 
 /*
- * 11. Create a dent around the selected point.
+ * Find the position where the pointer intersects
+ * the squishy.
+ */
+
+function findSquishyIntersection():
+  THREE.Intersection | null {
+  raycaster.setFromCamera(
+    pointer,
+    camera,
+  );
+
+  const intersections =
+    raycaster.intersectObject(
+      squishy,
+      false,
+    );
+
+  const closestIntersection =
+    intersections[0];
+
+  return closestIntersection ?? null;
+}
+
+/*
+ * Deform the geometry around the current local
+ * contact point.
  */
 
 function deformSquishy(
-  worldHitPoint: THREE.Vector3,
+  localHitPoint: THREE.Vector3,
   strength: number,
 ): void {
-  const clampedStrength = THREE.MathUtils.clamp(
-    strength,
-    0,
-    1,
-  );
-  /*
-   * Raycasting returns a world-space point.
-   * Geometry vertices use local coordinates.
-   */
-  localHitPoint.copy(worldHitPoint);
-
-  squishy.worldToLocal(localHitPoint);
+  const clampedStrength =
+    THREE.MathUtils.clamp(
+      strength,
+      0,
+      1,
+    );
 
   for (
     let index = 0;
@@ -237,9 +643,12 @@ function deformSquishy(
     const arrayIndex = index * 3;
 
     /*
-     * Begin from the original position so repeated
-     * presses do not permanently accumulate dents.
+     * Always begin from the original geometry.
+     *
+     * This relocates the dent while dragging rather
+     * than accumulating permanent dents.
      */
+
     vertex.set(
       originalPositions[arrayIndex],
       originalPositions[arrayIndex + 1],
@@ -249,42 +658,68 @@ function deformSquishy(
     const distanceFromPress =
       vertex.distanceTo(localHitPoint);
 
-if (distanceFromPress < buldgeRadius) {
-  surfaceDirection
-    .copy(vertex)
-    .normalize();
+    if (
+      distanceFromPress <
+      activeMaterial.bulgeRadius
+    ) {
+      /*
+       * Use the geometry's original surface normal
+       * as its outward direction.
+       */
 
-  /*
-   * Region 1: push vertices inward.
-   */
-  if (distanceFromPress < dentRadius) {
-    const dentInfluence =
-      1 - distanceFromPress / dentRadius;
+      surfaceDirection
+        .set(
+          originalNormals[arrayIndex],
+          originalNormals[arrayIndex + 1],
+          originalNormals[arrayIndex + 2],
+        )
+        .normalize();
 
-    const softenedDentInfluence =
-      dentInfluence * dentInfluence;
+      /*
+       * Region 1: inward dent
+       */
 
-    vertex.addScaledVector(
-      surfaceDirection,
-      -dentDepth * clampedStrength * softenedDentInfluence,
-    );
-  } else {
-    /*
-     * Region 2: push the surrounding ring outward.
-     */
-    const ringProgress =
-      (distanceFromPress - dentRadius) /
-      (buldgeRadius - dentRadius);
+      if (
+        distanceFromPress <
+        activeMaterial.dentRadius
+      ) {
+        const dentInfluence =
+          1 -
+          distanceFromPress /
+            activeMaterial.dentRadius;
 
-    const bulgeInfluence =
-      Math.sin(Math.PI * ringProgress);
+        const softenedDentInfluence =
+          dentInfluence * dentInfluence;
 
-    vertex.addScaledVector(
-      surfaceDirection,
-      buldgeDepth * clampedStrength * bulgeInfluence,
-    );
-  }
-}
+        vertex.addScaledVector(
+          surfaceDirection,
+          -activeMaterial.dentDepth *
+            clampedStrength *
+            softenedDentInfluence,
+        );
+      } else {
+        /*
+         * Region 2: outward bulge
+         */
+
+        const ringProgress =
+          (distanceFromPress -
+            activeMaterial.dentRadius) /
+          (activeMaterial.bulgeRadius -
+            activeMaterial.dentRadius);
+
+        const bulgeInfluence = Math.sin(
+          Math.PI * ringProgress,
+        );
+
+        vertex.addScaledVector(
+          surfaceDirection,
+          activeMaterial.bulgeDepth *
+            clampedStrength *
+            bulgeInfluence,
+        );
+      }
+    }
 
     positionAttribute.setXYZ(
       index,
@@ -297,14 +732,15 @@ if (distanceFromPress < buldgeRadius) {
   positionAttribute.needsUpdate = true;
 
   /*
-   * Recalculate surface directions so lighting
-   * follows the new shape.
+   * Update the lighting directions after changing
+   * the shape.
    */
+
   geometry.computeVertexNormals();
 }
 
 /*
- * 12. Detect where the pointer presses the sphere.
+ * Begin pressing.
  */
 
 function handlePointerDown(
@@ -312,116 +748,112 @@ function handlePointerDown(
 ): void {
   updatePointerPosition(event);
 
-  raycaster.setFromCamera(
-    pointer,
-    camera,
-  );
+  const intersection =
+    findSquishyIntersection();
 
-  const intersections =
-    raycaster.intersectObject(
-      squishy,
-      false,
-    );
-
-  if (intersections.length === 0) {
+  if (!intersection) {
     contactMarker.visible = false;
     return;
   }
 
-  const closestIntersection =
-    intersections[0];
+  pressStrength =
+    activeMaterial.minimumPressStrength;
 
-    pressStrength = minimumPressStrength;
-    activeHitPoint.copy(closestIntersection.point,);
+  activePointerId = event.pointerId;
 
-    activePointerId = event.pointerId;
+  renderer.domElement.setPointerCapture(
+    event.pointerId,
+  );
 
-    renderer.domElement.setPointerCapture(
-      event.pointerId,
-    );
-    
   isPressed = true;
   isRecovering = false;
 
   /*
-   * Cancel any momentum remaining from a previous
-   * spring recovery.
+   * Cancel recovery momentum from the previous
+   * interaction.
    */
+
   vertexVelocities.fill(0);
+
+  triggeredCrunchThresholds.clear();
+
+  setActiveHitPoint(
+    intersection.point,
+  );
 
   contactMarker.visible = true;
 
-  contactMarker.position.copy(
-    activeHitPoint,
-  );
-
   deformSquishy(
-    activeHitPoint,
+    activeLocalHitPoint,
     pressStrength,
   );
-
-  console.log(
-    "Squishy pressed at:",
-    closestIntersection.point,
-  );
 }
+
+/*
+ * Move the contact point while dragging.
+ */
 
 function handlePointerMove(
   event: PointerEvent,
 ): void {
-  if (!isPressed || event.pointerId !== activePointerId){
+  if (
+    !isPressed ||
+    event.pointerId !== activePointerId
+  ) {
     return;
   }
 
   updatePointerPosition(event);
 
-  raycaster.setFromCamera(
-    pointer,
-    camera,
+  const intersection =
+    findSquishyIntersection();
+
+  if (!intersection) {
+    return;
+  }
+
+  setActiveHitPoint(
+    intersection.point,
   );
-
-  const intersections = 
-    raycaster.intersectObject(
-      squishy,
-      false,
-    );
-
-    if (intersections.length === 0) {
-      return;
-    }
-
-    const closestIntersection = 
-      intersections[0];
-
-    activeHitPoint.copy(
-    closestIntersection.point,
-    );
-
-    contactMarker.position.copy(
-    activeHitPoint,
-    );
 }
 
 /*
- * 13. Begin spring recovery after release.
+ * Release the squishy.
  */
 
-function handlePointerUp(event: PointerEvent,):
-void {
-  if (!isPressed || event.pointerId !== activePointerId) {
+function handlePointerUp(
+  event: PointerEvent,
+): void {
+  if (
+    !isPressed ||
+    event.pointerId !== activePointerId
+  ) {
     return;
   }
-  if (renderer.domElement.hasPointerCapture(event.pointerId,)){
-    renderer.domElement.releasePointerCapture(event.pointerId,);
+
+  if (
+    renderer.domElement.hasPointerCapture(
+      event.pointerId,
+    )
+  ) {
+    renderer.domElement.releasePointerCapture(
+      event.pointerId,
+    );
   }
 
   activePointerId = null;
+
   isPressed = false;
   isRecovering = true;
+
   pressStrength = 0;
 
   contactMarker.visible = false;
 }
+
+/*
+ * Pointer listeners
+ */
 
 renderer.domElement.addEventListener(
   "pointerdown",
@@ -444,62 +876,45 @@ renderer.domElement.addEventListener(
 );
 
 /*
- * 14. Add lighting.
+ * Fire crunchy feedback when a new pressure level
+ * is reached.
+ *
+ * Console messages will be replaced with actual
+ * audio in the next checkpoint.
  */
 
-const ambientLight = new THREE.AmbientLight(
-  0xffffff,
-  1.5,
-);
+function updateCrunchThresholds(): void {
+  for (
+    const threshold of
+      activeMaterial.crunchThresholds
+  ) {
+    const hasCrossedThreshold =
+      pressStrength >= threshold;
 
-scene.add(ambientLight);
+    const hasAlreadyTriggered =
+      triggeredCrunchThresholds.has(
+        threshold,
+      );
 
-const directionalLight =
-  new THREE.DirectionalLight(
-    0xffffff,
-    2.5,
-  );
+    if (
+      hasCrossedThreshold &&
+      !hasAlreadyTriggered
+    ) {
+      triggeredCrunchThresholds.add(
+        threshold,
+      );
 
-directionalLight.position.set(3, 4, 5);
-
-directionalLight.castShadow = true;
-
-directionalLight.shadow.mapSize.width = 1024;
-directionalLight.shadow.mapSize.height = 1024;
-
-scene.add(directionalLight);
-
-/*
- * 15. Create the floor.
- */
-
-const floorGeometry = new THREE.PlaneGeometry(
-  10,
-  10,
-);
-
-const floorMaterial =
-  new THREE.MeshStandardMaterial({
-    color: "#f8dfe9",
-    roughness: 0.9,
-    metalness: 0,
-  });
-
-const floor = new THREE.Mesh(
-  floorGeometry,
-  floorMaterial,
-);
-
-floor.rotation.x = -Math.PI / 2;
-floor.position.y = -1.25;
-
-floor.receiveShadow = true;
-
-scene.add(floor);
+      console.log(
+        `Crunch at ${Math.round(
+          threshold * 100,
+        )}% pressure`,
+      );
+    }
+  }
+}
 
 /*
- * 16. Move displaced vertices back toward their
- * original positions using spring motion.
+ * Deepen the deformation while held.
  */
 
 function updatePressedSquishy(
@@ -511,16 +926,88 @@ function updatePressedSquishy(
 
   pressStrength = THREE.MathUtils.clamp(
     pressStrength +
-      pressBuildSpeed * deltaTime,
+      activeMaterial.pressBuildSpeed *
+        deltaTime,
     0,
     1,
   );
 
+  updateCrunchThresholds();
+
   deformSquishy(
-    activeHitPoint,
+    activeLocalHitPoint,
     pressStrength,
   );
 }
+
+/*
+ * Compress the entire shape in addition to the
+ * local dent.
+ */
+
+function updateWholeCompression(
+  deltaTime: number,
+): void {
+  const compressionStrength =
+    isPressed ? pressStrength : 0;
+
+  wholeScaleTarget.set(
+    1 +
+      activeMaterial.compressionX *
+        compressionStrength,
+
+    1 -
+      activeMaterial.compressionY *
+        compressionStrength,
+
+    1 +
+      activeMaterial.compressionZ *
+        compressionStrength,
+  );
+
+  /*
+   * Frame-rate-independent smoothing.
+   */
+
+  const response =
+    1 - Math.exp(-12 * deltaTime);
+
+  squishy.scale.lerp(
+    wholeScaleTarget,
+    response,
+  );
+
+  /*
+   * Keep the scaled shape touching the floor.
+   */
+
+  squishy.position.y =
+    floorY -
+    baseGeometryMinY *
+      squishy.scale.y;
+
+  /*
+   * Keep the debugging marker attached to the same
+   * local contact position while the object scales.
+   */
+
+  if (isPressed) {
+    squishy.updateMatrixWorld(true);
+
+    contactMarker.position.copy(
+      activeLocalHitPoint,
+    );
+
+    squishy.localToWorld(
+      contactMarker.position,
+    );
+  }
+}
+
+/*
+ * Spring displaced vertices back to their original
+ * positions.
+ */
 
 function updateSpringRecovery(): void {
   if (!isRecovering) {
@@ -536,9 +1023,6 @@ function updateSpringRecovery(): void {
   ) {
     const arrayIndex = index * 3;
 
-    /*
-     * Read the currently visible vertex position.
-     */
     const currentX =
       positionAttribute.getX(index);
 
@@ -548,9 +1032,6 @@ function updateSpringRecovery(): void {
     const currentZ =
       positionAttribute.getZ(index);
 
-    /*
-     * Read the vertex's original target position.
-     */
     const targetX =
       originalPositions[arrayIndex];
 
@@ -560,46 +1041,56 @@ function updateSpringRecovery(): void {
     const targetZ =
       originalPositions[arrayIndex + 2];
 
-    /*
-     * Calculate the remaining distance home.
-     */
-    const distanceX = targetX - currentX;
-    const distanceY = targetY - currentY;
-    const distanceZ = targetZ - currentZ;
+    const distanceX =
+      targetX - currentX;
+
+    const distanceY =
+      targetY - currentY;
+
+    const distanceZ =
+      targetZ - currentZ;
 
     /*
-     * Distance creates spring acceleration.
+     * Distance creates acceleration.
      */
+
     let velocityX =
       vertexVelocities[arrayIndex] +
-      distanceX * springStrength;
+      distanceX *
+        activeMaterial.springStrength;
 
     let velocityY =
       vertexVelocities[arrayIndex + 1] +
-      distanceY * springStrength;
+      distanceY *
+        activeMaterial.springStrength;
 
     let velocityZ =
       vertexVelocities[arrayIndex + 2] +
-      distanceZ * springStrength;
+      distanceZ *
+        activeMaterial.springStrength;
 
     /*
-     * Damping gradually removes movement energy.
+     * Damping removes movement energy.
      */
-    velocityX *= damping;
-    velocityY *= damping;
-    velocityZ *= damping;
 
-    /*
-     * Velocity changes the visible position.
-     */
-    let nextX = currentX + velocityX;
-    let nextY = currentY + velocityY;
-    let nextZ = currentZ + velocityZ;
+    velocityX *=
+      activeMaterial.damping;
 
-    /*
-     * Check both position and velocity so vertices
-     * do not stop while still visibly moving.
-     */
+    velocityY *=
+      activeMaterial.damping;
+
+    velocityZ *=
+      activeMaterial.damping;
+
+    let nextX =
+      currentX + velocityX;
+
+    let nextY =
+      currentY + velocityY;
+
+    let nextZ =
+      currentZ + velocityZ;
+
     const hasSettled =
       Math.abs(targetX - nextX) <
         settleThreshold &&
@@ -615,10 +1106,6 @@ function updateSpringRecovery(): void {
         settleThreshold;
 
     if (hasSettled) {
-      /*
-       * Snap very small remaining differences
-       * exactly back to their original values.
-       */
       nextX = targetX;
       nextY = targetY;
       nextZ = targetZ;
@@ -657,7 +1144,7 @@ function updateSpringRecovery(): void {
 }
 
 /*
- * 17. Render every frame.
+ * Animation loop
  */
 
 let previousFrameTime: number | null = null;
@@ -669,14 +1156,22 @@ function animate(
     previousFrameTime = currentTime;
   }
 
+  /*
+   * Convert milliseconds into seconds.
+   *
+   * Limit unusually large frame gaps.
+   */
+
   const deltaTime = Math.min(
-    (currentTime - previousFrameTime) / 1000,
+    (currentTime - previousFrameTime) /
+      1000,
     0.05,
   );
 
   previousFrameTime = currentTime;
 
   updatePressedSquishy(deltaTime);
+  updateWholeCompression(deltaTime);
   updateSpringRecovery();
 
   renderer.render(scene, camera);
@@ -685,18 +1180,21 @@ function animate(
 renderer.setAnimationLoop(animate);
 
 /*
- * 18. Keep the camera and renderer correct when
- * the browser window changes size.
+ * Browser resizing
  */
 
 function handleResize(): void {
   camera.aspect =
-    window.innerWidth / window.innerHeight;
+    window.innerWidth /
+    window.innerHeight;
 
   camera.updateProjectionMatrix();
 
   renderer.setPixelRatio(
-    Math.min(window.devicePixelRatio, 2),
+    Math.min(
+      window.devicePixelRatio,
+      2,
+    ),
   );
 
   renderer.setSize(
